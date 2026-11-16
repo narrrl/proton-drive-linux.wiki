@@ -5,6 +5,7 @@ up to Proton Drive and kept in step with it. This page covers adding one, what t
 that should not be backed up, changes that are still waiting to upload, conflicts, and pausing.
 
 - [Add a folder](#add-a-folder)
+- [Attach an existing My files folder](#attach-an-existing-my-files-folder)
 - [Synced or online only](#synced-or-online-only)
 - [Move files between synced folders and My files](#move-files-between-synced-folders-and-my-files)
 - [Stop syncing a folder](#stop-syncing-a-folder)
@@ -74,7 +75,8 @@ again when they move into a synced one.
 
 **Stop Syncing** in the app, or `pdfs sync rm ID`, keeps both the local files and the copy on
 Proton Drive. To delete the copy on Proton Drive as well, tick **Also delete from Proton Drive**,
-or add `--delete-remote`.
+or add `--delete-remote`. Attached My files folders always keep the cloud copy;
+`--delete-remote` is refused for them.
 
 ## Sync a folder from scratch
 
@@ -98,10 +100,39 @@ apply together:
    !important.log
    ```
 
-2. The `ignore_patterns` list in `config.json`, for every synced folder (see
-   [Configuration](Configuration#ignore_patterns)). When you have not set it, it skips
-   `.git/`, `.hg/`, `.svn/`, `node_modules/`, `target/`, `.venv/`, `__pycache__/`, `*~`,
-   `*.swp`, `*.tmp`, `.DS_Store` and `Thumbs.db`.
+2. The patterns for every synced folder: **Preferences → Sync → Excluded Files** in the app, or
+   `ignore_patterns` in `config.json` (see [Configuration](Configuration#ignore_patterns)).
+   Built in are version control (`.git/`, `.hg/`, `.svn/`), dependency and build folders
+   (`node_modules/`, `target/`, `.venv/`, `__pycache__/`), and what editors, downloads and other
+   systems leave behind (`*~`, `*.swp`, `*.tmp`, `*.part`, `*.crdownload`, `*.kate-swp`, office
+   lock files, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `.directory`, trash folders, `.nfs*` and
+   `.fuse_hidden*`). Each built-in pattern can be turned off on its own.
+
+In the app, open the **Sync** page, then **Folders**. Under the folder list, **Excluded Files**
+shows how many patterns apply to all synced folders and how many each folder has of its own:
+
+- **Add Pattern** asks for a pattern and where it applies: all synced folders, or one of them.
+- **All Synced Folders** opens Preferences → Sync, with every pattern and the built-in ones.
+- A folder opens the editor for its own rules, which **Excluded Files…** in the folder's menu
+  opens too. It checks every line as you type, and **Check a path** tells you whether a file is
+  synced and which pattern decides. If the file changed meanwhile, for example on another
+  computer, it asks before replacing that version.
+
+From a terminal:
+
+```bash
+pdfs sync ignore list            # the patterns for every synced folder
+pdfs sync ignore add '*.db'      # leave out files ending in .db
+pdfs sync ignore remove '*.db'
+pdfs sync ignore reset           # back to the built-in patterns
+pdfs sync ignore add 'cache/' --folder ~/Projects    # only in ~/Projects/.pdfsignore
+pdfs sync ignore list --folder ~/Projects
+pdfs sync ignore check ~/Projects/app/node_modules
+```
+
+The rules apply to folders kept on this computer. Files you save into `~/ProtonDrive` itself or into
+an online-only folder are always uploaded, except download and editor scratch files, which wait for
+their final name.
 
 Rules are read again on every sync pass. Excluding never deletes anything: a file that becomes
 excluded is no longer synced, and its copy on Proton Drive stays.
@@ -169,3 +200,28 @@ The version you do not keep goes to the Trash, so a wrong choice can be undone.
   `pdfs sync resume` continues at once.
 - **Limit bandwidth** under **Preferences → General → Network**, or with
   `pdfs sync limit --up 2M --down 10M`. `0` removes a limit.
+
+## Attach an existing My files folder
+
+Run `pdfs sync attach /path/to/local --to Work` to merge a real local directory
+with the existing `Work` folder in My files. `--to` also accepts an absolute path
+inside the My files mount. Both folders must already exist.
+
+The local directory stays a normal mirrored directory. The first pass copies files
+found on only one side, adopts identical files, and keeps a conflict copy when
+versions differ; it does not propagate deletions. Later passes use ordinary
+bidirectional sync, including deletions and the existing wipe guards.
+
+The My files root, shared folders, overlapping sync roots, and local paths inside
+or containing the cloud mount are refused. Use `pdfs sync list` to find the new
+folder's ID and monitor its state. `pdfs sync rm ID` stops syncing and keeps both
+copies. `--delete-remote` is refused for attached folders.
+
+Attached folders support **mirror** mode only. Use the main My files mount for online-only
+access. They are listed separately from device backups and are not included in the device
+profile used to restore another computer.
+
+On the first sync, the remote version keeps the original name when both versions differ.
+The local version is preserved as a conflict copy next to it and is uploaded too. If the
+remote root is trashed or moved outside My files, syncing stops with an error and local
+files are kept.
