@@ -16,7 +16,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Tests sit in `#[cfg(test)]` modules next to the code. Database tests are in
-`crates/pdfs-core/src/db/tests.rs`; a schema change adds one that migrates from the previous
+`crates/pdfs-store/src/db/tests.rs`; a schema change adds one that migrates from the previous
 version.
 
 To check the migrations against a real database, point `PDFS_MIGRATE_DB` at it and run the
@@ -24,7 +24,7 @@ ignored test. It migrates a copy taken with `VACUUM INTO` and never writes the d
 
 ```bash
 PDFS_MIGRATE_DB=~/.local/state/proton-drive-linux/cache.db \
-  cargo test -p pdfs-core a_copy_of_a_real_database -- --ignored
+  cargo test -p pdfs-store a_copy_of_a_real_database -- --ignored
 ```
 
 ## Simulation runs
@@ -266,6 +266,73 @@ typo it is. A release run leaves it unset.
 | `PDFS_ACCEPTANCE_CONVERGENCE` | `1` checks that several `--live` paths show the same bytes |
 | `PDFS_ACCEPTANCE_MIN_MIBPS`, `PDFS_ACCEPTANCE_MIN_OPS` | Throughput floors |
 | `PDFS_ACCEPTANCE_UNIT` | The systemd unit `--durability` restarts |
+
+## A second account next to your own
+
+`PDFS_INSTANCE=<name>` runs the client as a separate instance. The name is 1 to 32 lowercase
+letters, digits or `-`. Everything that keeps an account apart gets the name as a suffix:
+
+- the config, state and cache directories (`~/.config/proton-drive-linux-<name>` and so on),
+  and with them the database, the control socket and the machine id
+- the Secret Service entry and the kernel keys
+- the default mountpoint, `~/ProtonDrive-<name>`
+
+The systemd unit runs only the default instance. With an instance set, `pdfs login` does not
+restart it; start that instance's daemon by hand:
+
+```bash
+PDFS_INSTANCE=test pdfs login
+PDFS_INSTANCE=test pdfs daemon
+```
+
+### The one-edit benchmark
+
+`scripts/live-bench.py` times a single edit in a synced folder against a real account, on its own
+instance (`bench` by default). For each tree size it attaches a new folder in My files, waits for
+the first sync, edits one file and reports:
+
+- debounce: the write until the sync pass starts
+- the pass, by stage and by call to Drive, from `pdfs diagnostics`
+- verify: the end of the pass until `pdfs versions list` shows the new revision
+
+Then it detaches the folder and moves it to the trash.
+
+```bash
+scripts/live-bench.py --account-env path/to/.env --pdfs target/debug/pdfs --sizes 20,500
+```
+
+The env file holds `username=`, `password=` and, for two-factor sign-in, `PROTON_TOTP_SECRET=`.
+The script types them into `pdfs login` and never prints them. The session stays in the
+instance's keyring entry so the next run does not sign in again; `--logout` forgets it. When
+Proton asks for a CAPTCHA, sign in once by hand with `PDFS_INSTANCE=bench pdfs login`.
+
+The script refuses a `pdfs` built without `PDFS_INSTANCE`, which would act on your own account.
+A new folder's first sync uploads about two small files a second (eight at a time), so with a
+500-file tree the edit is timed a few minutes in. A run that is cut short leaves its folder behind;
+the next run removes it.
+
+### The small-file benchmark
+
+`--scenario small` times many small files instead, the case that the API's one-request small
+upload is for. For each tree size (200 by default) it makes files of `--small-size` random bytes
+(4096 by default), plus `--images` noise PNGs that get thumbnails (10 by default). It then:
+
+- times the first sync, until every file is uploaded and the folder is quiet
+- rewrites `--edits` of the files at once (50 by default) and times until all are uploaded again
+
+For each phase it reports wall time, files per second, the daemon's CPU time, and the requests
+the daemon sent. The requests are API calls by method, plus storage uploads. It counts them from
+the SDK's telemetry: the daemon runs with `RUST_LOG=info,pgp=error,proton_sdk::telemetry=debug`,
+and its log goes to the work directory. If the SDK tags each request with its endpoint, the JSON
+output also counts requests per endpoint.
+
+```bash
+scripts/live-bench.py --account-env path/to/.env --pdfs target/release/pdfs --scenario small \
+  --json small.json
+```
+
+Wall time varies by 2x between runs against the live service. Compare medians of three runs,
+and treat the request counts as the stable measure.
 
 ## Before a release
 

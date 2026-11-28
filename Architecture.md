@@ -47,9 +47,15 @@ graph TD
 
 | Crate | Holds |
 |---|---|
-| [`pdfs-core`](https://github.com/narrrl/proton-drive-linux/tree/main/crates/pdfs-core) | Authentication and keyring (`auth`), configuration and directories (`config`), the SQLite schema and queries (`db/`), the content cache (`cache`), the control protocol (`control`), search scoring, ignore rules, Google Takeout parsing, the machine profile |
-| [`pdfs-fuse`](https://github.com/narrrl/proton-drive-linux/tree/main/crates/pdfs-fuse) | The daemon: FUSE handlers (`filesystem`), the tree (`state`), reads (`reads`), the queue and the drain (`queue`, `drain`, `upload`), the link state (`link`), remote events (`background`), the sync engine (`sync`, `sync/`), moves between locations (`relocate`), control handlers (`control`), push events (`events`), photos, sharing, devices, the supervisor, and the simulation tests (`sim/`) |
-| [`pdfs-cli`](https://github.com/narrrl/proton-drive-linux/tree/main/crates/pdfs-cli) | The `pdfs` binary. `pdfs daemon` runs the daemon in-process; every other command is a control-socket client |
+| [`pdfs-core`](https://github.com/narrrl/proton-drive-linux/tree/main/crates/pdfs-core) | Authentication and keyring (`auth`), configuration and directories (`config`), the control protocol (`control`), search scoring, ignore rules, Google Takeout parsing, the machine profile, the transfer registry (`transfers`) and the shutdown signal (`shutdown`) |
+| [`pdfs-store`](https://github.com/narrrl/proton-drive-linux/tree/main/crates/pdfs-store) | The SQLite schema and queries (`db/`), the content cache (`cache`) |
+| [`pdfs-drive`](https://github.com/narrrl/proton-drive-linux/tree/main/crates/pdfs-drive) | The `DriveApi` seam over the SDK, the call counter (`counted`), and `FakeDrive` for the simulations |
+| [`pdfs-sync`](https://github.com/narrrl/proton-drive-linux/tree/main/crates/pdfs-sync) | The mirror engine: its passes (`mirror`), split into the walks (`mirror::walk`), applying a plan (`mirror::apply`) and the push pass (`mirror::push`), its engine thread (`mirror::engine`), its reads and writes of the local disk in one module (`mirror::local`), and the parts with no I/O: planner, what each walk proves about a path (`evidence`), pass model and pass trace. It owns its state (`SyncParts`), reads and writes its tables only through `SyncStore`, and reaches the daemon only through `SyncHost` |
+| [`pdfs-sched`](https://github.com/narrrl/proton-drive-linux/tree/main/crates/pdfs-sched) | The admission port: a service describes each step of background work it is about to run (`Step`: its class and its root) and waits for a `Permit` from an `Admission`. `Bounded` admits a fixed number at once. The mirror engine admits every upload, download and folder creation of a pass through it |
+| [`pdfs-vfs`](https://github.com/narrrl/proton-drive-linux/tree/main/crates/pdfs-vfs) | The mounted-files service, with no kernel adapter: the tree (`tree`: nodes, stable inodes, per-mount roots), the reserved inodes (`ids`), the open files (`open`: write handles and their authored ranges, released writes waiting for upload, directory handles, `fallocate` rules), the open-file service (`files`: open, write, resize, fsync and close, behind the `FilesHost` port), the namespace service (`namespace`: create, mkdir, unlink, rmdir and rename behind the `NamespaceHost` port, and the settling of a cut-off replacing rename), a headless adapter that serves both by path (`headless`) and the scenarios every adapter has to pass (`conformance`), and what the mount accepted but has not sent yet (`writes`: queued revisions, nodes removed here, echoes of our own changes). Errors are typed; the FUSE adapter maps them to errno |
+| [`pdfs-fuse`](https://github.com/narrrl/proton-drive-linux/tree/main/crates/pdfs-fuse) | The daemon: FUSE handlers (`filesystem`), finding nodes (`resolve`), folder listings and file sizes (`listing`, `sizes`), reads (`reads`), queueing and the drain (`enqueue`, `queue`, `drain`, `upload`), calls sent straight to Drive (`remote`), requests by path (`requests`), startup recovery (`recovery`), pins, search, trash, the shared tree (`shared`), the link state (`link`), remote events (`background`), the daemon's side of the sync engine (`sync`, which implements `SyncHost`), moves between locations (`relocate`), control handlers (`control`), push events (`events`), photos, sharing, devices, the supervisor, and the simulation tests (`sim/`) |
+| [`pdfs-daemon`](https://github.com/narrrl/proton-drive-linux/tree/main/crates/pdfs-daemon) | The daemon's composition root: waits for a session, opens the database and the content cache, resumes the session and mounts, then remounts or retries with a backoff and records each failure |
+| [`pdfs-cli`](https://github.com/narrrl/proton-drive-linux/tree/main/crates/pdfs-cli) | The `pdfs` binary. `pdfs daemon` runs `pdfs_daemon::run` in-process; every other command is a control-socket client |
 | [`pdfs-gui`](https://github.com/narrrl/proton-drive-linux/tree/main/crates/pdfs-gui) | `pdfs-app`, `pdfs-tray` and `pdfs-prompt`. Pages in `src/app/pages/`, widgets in `src/app/widgets/`, CSS and icons in `resources/` |
 
 The daemon runs as the systemd user unit `proton-drive.service`. Only the daemon holds the
@@ -303,7 +309,7 @@ so it only drops gallery rows or marks the timeline stale (`TIMELINE_TTL`, 60 s)
 ## 7. Synced folders
 
 A synced folder in **mirror** mode is a plain local directory kept in step with a folder under
-this computer's device in Drive. It has its own engine (`sync.rs`, `sync/`); it does not use the
+this computer's device in Drive. It has its own engine (`pdfs-sync`'s `mirror`); it does not use the
 queue of §5 yet (§13). A folder in **online-only** mode is a FUSE session on the tree (§2), and
 its changes go through the queue like My files.
 
@@ -337,8 +343,23 @@ A filesystem watcher (`notify`) and a remote poll every 120 s feed a debounced p
 
 Safety rules:
 
+- **Absence is a typed fact** (`pdfs_sync::evidence`). For each path and side, a pass knows
+  that it is there (`Present`), that the walk read the folder it would be in completely and it
+  was not there (`Absent`), that the ignore rules exclude it (`Excluded`), or that the walk could
+  not tell, and why (`Unknown`: unreadable or vanished here; unread, under a short listing or
+  under a failed listing on Drive). Only a path known on both sides is classified, and only
+  `Absent` backs a deletion. Every deletion a pass plans is checked against the evidence once
+  more, and one it does not back is not made: the pass logs it, counts it as `unproven
+  deletions` in its trace and fails the step, and the next pass plans it again. The count
+  should stay at zero.
 - **Wipe guard.** A pass in which every previously synced file has vanished locally is refused
   instead of trashing the whole folder on Drive. It applies to any non-empty baseline.
+- **Deletion window.** The wipe guard sees one pass. A tree lost a little at a time passes it once
+  per pass, so each folder also counts the deletions it made in the last day, on either side, in
+  `sync_delete_window` (schema 50). A mirror pass whose deletions would bring that count to nine
+  tenths of what the folder tracked is refused (`guard_delete_window`). A user emptying one large
+  subfolder of a healthy tree stays under it. A pass records its plan before it deletes and what
+  it actually deleted once it ends. Changing or removing the folder drops the window.
 - **Open for writing.** Files that some process holds open for writing (`/proc/*/fd`,
   `open_for_write_set`) are left out of the pass and picked up after they are closed.
 - **Ignore rules.** `.pdfsignore` (or `.protonignore`) at the folder root plus `ignore_patterns`
@@ -465,7 +486,9 @@ both with `pdfs_core::search::relevance_score`, so the prompt can merge them int
 | `pdfs-control` | Accepts control connections; at most 64 handlers |
 | `pdfs-events` | Publishes status, transfer and topic changes to subscribers |
 | `pdfs-sync`, `pdfs-sync-poll` | Mirror passes and the remote poll (§7) |
-| Tokio runtime | Remote calls, and the Drive and photos event streams (§6) |
+| `pdfs-event-sync`, `pdfs-photo-events` | Async tasks on the Tokio runtime that follow the Drive and photos event streams (§6) |
+| `pdfs-gallery` | Async task. Refreshes the gallery's visibility every minute and on request |
+| Tokio runtime | Remote calls |
 | `pdfs-online-probe` | Probes Drive while offline |
 | `pdfs-pin-keeper` | Checks pins once a second for work: every pin at startup, when the link returns and after the event feed loses continuity, and the pins a batch of remote events changed. Downloads files kept offline that are missing or stale; failures retry with a backoff of 30 s to 30 min (`docs/BUGS.md` B282) |
 | `pdfs-supervisor` | Logs workers that hold one job for minutes, a queue that stops draining, and control requests that never return; samples memory; pings the systemd watchdog only after a round trip over the control socket succeeds (`WatchdogSec=120`) |
@@ -473,8 +496,31 @@ both with `pdfs_core::search::relevance_score`, so the prompt can merge them int
 | Smaller helpers | `pdfs-localindex` (home index for search), `pdfs-pause` (ends a timed pause), `pdfs-similar` (similar photos, on request), `pdfs-diagnostics` |
 
 Long-running loops wait on one shared `Shutdown` signal instead of sleeping, so a stop joins them
-instead of leaving them behind (`docs/BUGS.md` B44). `pdfs diagnostics` reports what each worker
-is doing.
+instead of leaving them behind (`docs/BUGS.md` B44). Each long-lived thread is a
+`pdfs_core::lifecycle::Service`, defined in `pdfs-fuse/src/services.rs`. A service says what its
+thread is called, whether the mount can run without it, and, if it blocks where the signal does
+not reach, the call that wakes it: the drain's condvar, the sync engine's `Stop` message, a
+connection to the control socket. The mount builds the list and starts it through
+`Services::start`. A required service that cannot start fails the mount attempt, which is retried;
+an optional one (the sync engine, the event sampler, the supervisor, the inhibitor) is logged and
+skipped. A stop signals, wakes and joins them in reverse start
+order, up to one 10-second deadline, and names any that are still running at the end. A
+service can also be an async task on the runtime (`Services::spawn_task`): the event streams and
+the gallery refresh. A stop aborts such a task at its next `.await` and waits for it to end. These
+tasks used to run until the runtime went away, which on a stop is when the process exits.
+The sims fail a run whose stops leave a service running.
+`pdfs diagnostics` reports what each worker is doing and which services are still running. The
+supervisor warns once about a service that ended while the mount runs.
+
+Work a request starts and does not wait for (a cache check, `VACUUM`, an import, a folder pin, a
+re-date, a profile backup, a size upgrade) runs as a one-shot job:
+`ServiceBoard::spawn_job` starts it on a named thread and lists it until it ends. `pdfs
+diagnostics` shows the jobs running and how long each has run. Async work of the same kind (the
+trash, timeline and album refreshes a listing starts) goes through `ServiceBoard::spawn_task_job`
+and is listed the same way. Each control connection is a job too. A stop closes the board to new
+jobs, aborts the async ones and joins the thread jobs before the services, up to the same
+deadline. A long job checks the `Shutdown` signal between steps. Jobs used to be left running, and
+one still waiting on Drive when the runtime went away panicked on its next timer.
 
 ---
 
@@ -625,7 +671,7 @@ Features whose code is shaped by a constraint that the code alone does not expla
 
 ### Photos
 
-`pdfs-fuse/src/photos.rs`, `pdfs-core/src/db/photos.rs`, `pdfs-gui/src/app/pages/photos.rs`.
+`pdfs-fuse/src/photos.rs`, `pdfs-store/src/db/photos.rs`, `pdfs-gui/src/app/pages/photos.rs`.
 
 - **Favorites** use the SDK's photo tags. Favoriting a photo that is not on the account's own
   photos volume (shared, or only in an album) is refused: it would need re-encryption the SDK does
@@ -671,5 +717,235 @@ local state per node as each batch lands.
   applier for everything that comes from Drive is the next step.
 - **Mirrored folders** still have their own engine (§7). They move onto the local tree and the
   queue after that.
+
+### 4.0: from one daemon to composed services
+
+The daemon grew one feature at a time inside `pdfs-fuse`, which now holds the FUSE handlers, the
+drain, the sync engine, photos, thumbnails, takeout, devices, the control server, the supervisor
+and diagnostics. Everything shares one `Core` struct (`lib.rs`) with over seventy fields, so any
+code can take any lock in any order, and a new feature can deadlock an old one (`docs/BUGS.md`
+B110, the cold size upgrade, the diagnostics threads stuck behind the database writer). Over
+forty threads are spawned ad hoc, each with its own stop and join rules. The only real seam is
+`DriveApi` (`drive.rs`), which is what lets the simulation tests run against a fake Drive.
+
+4.0 splits the daemon into services that each own their state and threads, behind ports that can
+be swapped and tested alone. Dependencies point inward; inner crates never see GTK, `fuser`,
+`libc` error numbers or SDK node types.
+
+```
+apps       pdfs-cli, pdfs-gui                     talk to the daemon over the control socket only
+daemon     pdfs-daemon                            builds the services, supervisor, diagnostics, control server
+adapters   pdfs-fuse (Linux FUSE), pdfs-local (watch, scan, place), pdfs-drive (SDK adapter, fake Drive)
+services   pdfs-sync (mirrors), pdfs-vfs (mounted files: objects, handles, generations), photos, ...
+           pdfs-sched (admission: which step of background work may start)
+base       pdfs-store (SQLite, migrations), pdfs-core (config, protocol, ids, errors)
+```
+
+Six rules hold that shape:
+
+1. **Ownership.** Each service owns its state and its threads. Services talk through typed ports
+   or messages, never through another service's lock.
+2. **Lifecycle.** Each service starts from its dependencies and returns a handle with `stop`, a
+   bounded `join` and a health snapshot. The supervisor starts the services in dependency order
+   and stops them in reverse. No thread is left detached.
+3. **No lock across a boundary.** No lock is held across an SDK call, a FUSE reply or kernel
+   notification, a blocking send or a join. Debug builds check the order of the nested locks
+   that remain.
+4. **Short transactions.** A read never falls back to the writer connection. Diagnostics use
+   their own connection and report "busy" instead of waiting.
+5. **Absence is a fact, not a gap.** A locked, unreadable, partly listed or ignored path is never
+   read as deleted, whether in sync, in the mount or behind a locked store.
+6. **Headless tests.** Each service runs in tests without a mount, a desktop or a Proton account:
+   sync against the fake Drive and a temporary directory, the mounted-files service against a
+   fake store.
+
+The work goes in steps. Each ships the same behaviour with the simulation tests green:
+
+| Step | What |
+|---|---|
+| 0 | Finish what is open: the resumable walk of Drive's changed folders (B294), the ignored `set_len` error on a resize (B295), a reopen after close that depends on the single dispatch thread, and no conflict copy when a lost reply left the same content on Drive |
+| 1 | Seams and measurement: a `DriveApi` decorator that counts calls and their time, diagnostics that cannot hang (B296), lock-order checks, a live one-edit benchmark |
+| 2 | Move code into `pdfs-store`, `pdfs-drive` and `pdfs-sync` without changing it |
+| 3 | Split `Core` into services with a lifecycle, under a supervisor in `pdfs-daemon` |
+| 4 | Sync on evidence: a local dirty set, typed absence, a delete guard over the whole walk, and a durable intent for each effect, first in shadow mode |
+| 5 | `pdfs-vfs`: open files, then directories and renames, behind the FUSE adapter |
+| 6 | One admission policy for mirrors, reads and writeback |
+
+Step 3 so far: the daemon's long-lived threads and async loops start and stop through one
+`Services` set (§9).
+`Core`'s fields are grouped by owner, each group a struct in the module that owns it:
+`photos::PhotoJobs`, `drain::DrainState`, `reads::ReadState`, `sizes::SizeState`,
+`trash::TrashState`, `shared::SharedState`, `quota::QuotaCache`, `pause::SyncPause` and
+`sweep::SweepState`.
+`Core`'s methods are split by area out of `lib.rs` into their own modules. The daemon's run loop
+moved out of `pdfs-cli` into `pdfs-daemon`, which is where the services will be built.
+
+State that several owners share sits behind a narrow interface of its own:
+
+- `writes::WriteState` holds the write-back's queued writes, the nodes removed here and the echoes
+  the event feed owes. The queue, the drain and recovery own it. The read path, listings, the pin
+  keeper and the event feed ask it whether a node has a queued write, what size it gives the file,
+  and which nodes to leave out. They do not take its locks.
+- `session::SessionCells` holds what belongs to one mount's FUSE session: whether it is the
+  primary mount, its root inode, its kernel channel and whether it is up. An on-demand fork gets
+  fresh cells from `SessionCells::fork`, and shares the rest of `Core`.
+- `link::Link` holds whether Drive answers, next to when the link went down, and is the only
+  code that changes it: it flips the flag, logs the outage and wakes whoever waits. Code reads it
+  through `Core::is_online`.
+
+Some areas are services of their own rather than methods on `Core`. `sharing::Sharing` holds
+only the handles it calls (the client, Drive, the content cache, the transfer list and a read of
+the tree), and every one of its methods takes a node already resolved to its uid. Like the sync
+engine's `Syncer`, it can be built and tested without the rest of the daemon.
+
+`photos::Photos` is the timeline, albums, thumbnails, the Google Photos import and the redate
+job. It holds the handles it calls and the `PhotoJobs` state, and reaches the filesystem through a
+`PhotosHost` port with three methods: list a folder, for the recursive thumbnail build; note a
+change made here, so its echo in the event feed is not taken for a remote edit; and add an entry
+to the activity log. `Core::photos` builds one on demand with the daemon as its
+host, as `Core::syncer` does for the sync engine. Trashing photos stays on `Core`, because it
+checks write authority against the tree and drops open readers.
+
+`trash::Trash` lists the Drive trash, refreshes that listing, and restores or deletes from it. Its
+`TrashHost` port has two methods, both of which reach every mount: re-enumerate the folders a
+restored node comes back into, and forget nodes the server no longer has. `Core::trash` builds it
+on demand.
+
+`revisions::Revisions` lists, restores, deletes and saves a file's earlier revisions. Like
+`Sharing`, it only takes a node already resolved to its uid. Its `RevisionsHost` port checks that
+the node may be written, drops what describes the old content (cached blocks and open readers)
+and fetches it again if it is kept offline, and adds an activity entry.
+
+`devices::Devices` holds the account's devices on Drive: listing, renaming, deleting, adopting
+and migrating them, and registering this computer. Its `DevicesHost` port moves a folder, runs a
+sync pass and re-enumerates a folder, which is what migrating a device's folders needs. Synced
+folders and on-demand mounts are still methods on `Core`.
+
+`profile::ProfileBackup` writes this machine's profile to its device and reads the profiles other
+machines wrote, to offer their folders for restore. It needs nothing from the filesystem, so it
+has no host. Turning the offered folders into synced folders stays on `Core`.
+
+`maintenance::Maintenance` runs `VACUUM` and the deep integrity check as jobs, one at a time, and
+keeps the last check's findings.
+
+`search::Search` answers searches over the node and home indexes. It holds the database, the
+content cache, the on-demand mounts and the home indexer's busy flag.
+
+`recovery::Recovery` rebuilds the queue after a restart: the pending map, the staging area and
+writes fsynced before the stop. Its `RecoveryHost` port queues a recovered write. Rebuilding the
+tree stays on `Core`.
+
+The mount's background loops are services of their own too, each started from the list in
+`services.rs`:
+
+- `link::OnlineProbe` probes the link back while it is down. Its `LinkHost` port stores the root
+  Drive answered with, lets what waited on the link go (relisting, retrying backed-off ops,
+  waking the drain, rechecking pins), reports a refused session and repairs the root's share id.
+- `sweep::Sweeper` is the conflict sweep. Its `SweepHost` port asks whether a node is the
+  account's own, whether the mount is online, whether a node is busy in any mount and whether
+  the conflict listing can show a copy; it unhooks a trashed copy from every mount and adds
+  activity entries.
+- `keeper::PinKeeper` keeps pinned files current. Its `KeeperHost` port finds a node in the tree,
+  lists kept folders, describes a file as a pin keeps it and downloads it.
+- The inhibitor takes only the database and the stop signal.
+
+The drain workers, the control listener, the event sampler and the supervisor still take a whole
+`Core`. The drain is the write-back, which is part of the mounted-files service (step 5); the
+other three answer front ends with reports drawn from every area.
+
+The control socket answers each area's requests in a module of its own under `control/`:
+sharing, Photos, synced folders and devices, revisions, and the trash and cache. Each module
+exports a pattern macro naming its requests, and the main match hands them over in one arm, so
+the compiler still checks that every request has an answer. A module turns a path or a uid into a
+node once, then asks the service.
+
+What is left in `Core` is the mounted-files side: the tree and its per-mount state, reads,
+queued writes and the drain, listings and sizes, path requests, and the registry of on-demand
+mounts. Step 5 turns that into the `pdfs-vfs` service. `Core` also implements the services'
+host ports and builds each service on demand, which moves to `pdfs-daemon` once the services no
+longer need the tree.
+
+Step 5 has started. `pdfs-vfs` holds the tree (`tree::State`: every node a mount shows, its
+stable inode, the roots of each session) and the open files (`open::OpenFiles`: write handles by
+inode and by handle number, the inodes being released, and directory handles with their frozen
+listings). A write goes through `stage_write`, which reports a full disk as a typed error; the
+tree refuses a write to a read-only node with `NodeError`; the FUSE adapter maps both to errno.
+The crate depends on no kernel or GUI crate; `cargo tree -p pdfs-vfs` shows neither.
+
+The open-file service, `files::Files`, serves a file from open to close: the write open and its
+base, writes, resizes and `fallocate`, flush, the fsync barrier and the release. Each write
+handle counts its changes in a generation, and an fsync holds the handle's barrier from reading
+it to writing its sidecar, so overlapping fsyncs record in order (B301). What the service needs
+from Drive and the upload queue goes through `files::FilesHost`, which `Core` implements; the
+FUSE callbacks keep the inode translation, the choice of thread and the reply.
+
+The namespace service, `namespace::Namespace`, serves create, mkdir, unlink, rmdir and rename: whether a
+new node is made on Drive at once or queued, the parked create of a transient name, the POSIX
+checks on what `unlink`, `rmdir` and a replacing rename may remove, the order of a trash (Drive
+first, then the tree), and the replace journal written before a rename removes its destination. Drive calls, the queue and the access rules go through `namespace::NamespaceHost`, which
+`Core` implements. The module also holds the rules that settle a replacing rename a stop cut off
+(B302). What still sits in `pdfs-fuse` around the tree is the code that fills it (listings,
+sizes, the drain) and the read path.
+
+A second adapter, `headless::Headless`, serves both services by path, with no kernel and no
+Drive: its host queues every create in the store as the daemon does offline. It does itself what
+the kernel does before it calls the FUSE adapter: it resolves a path one name at a time, refuses
+a name that is taken, and opens a file it is asked to create when one exists. The scenarios in
+`pdfs_vfs::conformance` (written, resized, synced, closed and reopened files; folders; renames
+and removals with their POSIX refusals; an unlinked open file) run through it in `pdfs-vfs` and
+through a FUSE mount, online and offline, in `pdfs-fuse`'s simulations, and both see the same
+outcomes. `cargo tree -p pdfs-vfs` still shows no kernel or GUI crate.
+
+Step 6 has started. `pdfs-sched` holds the admission port: an `Admission` decides when a `Step`
+may start, and its `Permit` gives the capacity back when dropped. The mirror engine asks it
+before every upload, download and folder creation of a pass, through `SyncParts::admission`,
+instead of a semaphore of its own. The daemon supplies `Bounded` with the engine's old limit of
+8 (`SYNC_CONCURRENCY`); passes run one at a time, so the behaviour is the one from before. An
+account-wide controller that weighs mirror steps against mounted reads and the drain plugs in
+behind the same trait.
+
+An admission also reports its load (`Admission::load`): per class of step, how many run, how
+many wait, how long the oldest has waited, and the total and longest wait so far. `pdfs
+diagnostics` prints it, and each pass trace counts the time its steps spent in line
+(`admission wait`) apart from the time they spent on the network. This is the first item of the
+scheduler's delivery order: measure before any policy changes.
+
+The second item moves one cold path behind admission: a folder the mount has not listed yet. The
+daemon's admission is now `Classes`, a limit of its own per class of step, so mirror steps (8) and
+cold listings (32, above what the mount lists at once today) never wait for each other. Callers
+that find the same folder unlisted at once share one listing through a single flight
+(`pdfs_sched::flights`): the first lists it, the others wait and take what it published, and a
+follower whose leader failed lists the folder itself, so each caller still gets its own answer.
+A shared folder's refresh stays out of the flight, since its generation check settles races of
+its own.
+
+Step 4 has started, inside `pdfs-sync`:
+
+- **Typed absence.** `evidence` says, for each path a walk touched, what the walk proved about it:
+  present, absent, excluded by the ignore rules, or unknown, with the reason: a folder that could
+  not be read, a path that vanished during the scan, or a Drive listing that failed or came back
+  short. The mirror pass and the push pass both ask it, and a deletion without
+  proof that the path is gone is not made: it is logged and counted, and the next pass plans it
+  again.
+- **A delete guard over time.** Each mirror folder counts its deletions over the last day
+  (`sync_delete_window`), on either side. A pass that would bring the count to nine in ten of
+  what the folder held is refused, so a wipe spread over several passes is caught as one.
+- **The local dirty set.** `local_dirty::LocalDirty` holds where each folder changed on disk since
+  a pass last looked, as the watcher reports it, and whether the watch was live throughout. A pass
+  still walks the whole folder and counts the changes the set did not cover.
+- **The root reducer.** `root::Roots` holds one state machine per folder (discovering, following,
+  auditing, suspended, draining, handed off) that says how far the engine can trust what it has
+  seen. Its transitions are logged; nothing acts on them yet.
+
+Where step 3 stopped: `Core` no longer holds raw state, only the handles of the parts that own it,
+and the areas that are services of their own build from those handles. Taking `Core` apart
+further would change how hundreds of call sites reach the tree without changing who owns what, so
+the mounted-files side stays in `Core` until step 5 moves it out. The inner crates still see the
+SDK's id and node types (`NodeUid`, `Node`), which come with the whole `proton-sdk` crate; a
+crate in the SDK with only those types is the way out, and comes with an SDK release.
+
+Steps 0 to 3 are 4.0.0. Steps 4 to 6 follow in 4.x, one service at a time. Out of scope for
+now: an encrypted local vault (full-disk encryption covers a copied disk today), Windows and
+macOS adapters, and a separate repository for the sync engine.
 
 [ROADMAP.md](Roadmap) tracks these and the rest of the planned work.

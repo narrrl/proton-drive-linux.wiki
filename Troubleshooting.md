@@ -100,14 +100,14 @@ The page then runs without WebKit's isolation, so use this only for the sign-in.
 session keeps working without it. Signing in from your usual network, without a VPN, often avoids
 the CAPTCHA in the first place.
 
-### "This version of the app is no longer supported" or "Proton is temporarily refusing sign-in from this device"
+### "This version of the app is no longer supported" or sign-in code 2028
 
-Proton blocks sign-in for a while after too many attempts, or from a network it distrusts. It sends
-the first message even when your version is current. Do not retry for several hours, up to a day,
-then sign in once.
+For code 2028, pause before trying again. Proton does not give the client an expiry time.
+If the block persists, check whether you can sign in at [Drive on the web](https://drive.proton.me)
+and mention the code, client version and web sign-in result when contacting Proton support.
 
-If it still fails, run `RUST_LOG=debug pdfs login` and look for `code=` in the
-`proton api request failed` line. 2028 is this block; 5003 is a release Proton no longer accepts.
+If an older client only says to update, look for the `proton api request failed` line in
+`RUST_LOG=debug pdfs login`. Code 5003 means Proton no longer accepts that app version.
 
 ### Sign-in works but is forgotten after a restart
 
@@ -162,7 +162,13 @@ session before it shows your files.
 
 ### `fetch My Files root: … failed to decrypt: missing key` in the log
 
-Your account keys cannot open your Drive, which happens after a password reset: Proton locks the
+If Drive on the web opens your files, run `pdfs diagnose` and check the **Keys** section.
+A missing address key can prevent My Files from opening even when sign-in succeeded. On a
+cold start with no cached root the daemon waits for key recovery. After recovering your keys,
+choose **Retry** in the app or run `systemctl --user restart proton-drive.service`. If it still
+fails, include the client version and the redacted Keys findings in your report.
+
+If the web app also shows locked files after a password reset, Proton locks the
 files that were encrypted with the old keys. Since 3.4.1 the client then starts a new, empty My
 files. Your old files are still there, locked: open [drive.proton.me](https://drive.proton.me) and
 restore them with your previous password. If your files are not locked and the error stays, run
@@ -262,6 +268,77 @@ pdfs sync reset 1
 
 This downloads what Proton Drive has and uploads what only this computer has. Nothing is deleted.
 If you deleted the files on purpose, delete them on Proton Drive too, or stop syncing the folder.
+
+### A synced folder takes hours, or never finishes
+
+Every pass over a synced folder leaves a trace of where its time went. `pdfs diagnostics` shows
+the running pass and the last pass over each folder (one line each, wrapped here):
+
+```
+sync engine: pass on folder 2 for 2h14m, last progress 0s ago
+  folder 2 pass (running, 2h14m): baseline 3.1s, local walk 41m05s, remote walk 1h32m;
+    list children 1200x/4m10s (max 3.0s), read nodes 1200x/12m40s (max 4.2s),
+    read nodes full 1100x/1h15m (max 9.8s); local entries 493000, remote folders 1200,
+    nodes 310000, nodes full 290000, revisions recorded 290000; slowest listing "Fotos/2019" 9.8s
+```
+
+The journal has the same line as `sync: pass trace` when a pass ends, is cut short or takes longer
+than 30 seconds:
+
+```bash
+journalctl --user -u proton-drive.service | grep 'sync: pass trace'
+```
+
+What the parts mean:
+
+- **Stages:** `local walk` reads this computer's copy, `remote walk` lists Proton Drive, `plan`
+  decides what to do with each path, `apply` uploads, downloads and creates folders, and `cleanup`
+  removes deleted folders. `lock wait` is time spent waiting for a mode switch or a move to finish.
+- **`read nodes full`** unlocks one key per file, to read a size that changed or was never
+  recorded. A high count here on a folder that has not changed is the slow case from B294. Each
+  pass records what it read, so the count falls on the next pass even if this one is cut short.
+- **`slowest listing`** names the folder on Proton Drive that took longest to list.
+- **`admission wait`** is the time uploads, downloads and folder creations spent waiting for
+  their turn before they started. The service runs at most 8 of them at once. A large
+  `admission wait` next to a small `upload` total means the work queued inside the service and
+  did not wait on Proton Drive. The `admission of background steps` lines in `pdfs diagnostics`
+  show how many steps run and wait right now, and how long the oldest one has waited.
+- **`reused`** and **`dirty folders`:** once a pass has listed the whole folder on Proton Drive,
+  later passes start from that listing (`reused` paths) and list only the folders Proton Drive
+  reported a change in (`dirty folders`). A pass with no `reused` count listed everything. That
+  happens on the first pass, once a day, and after the daemon lost track of Proton Drive's
+  changes. **`resumed`** counts the paths a pass took from a listing that a restart cut short.
+
+- **`unproven deletions`** counts deletions a pass planned for a path it had not proven gone,
+  and so did not make. It should never appear. If it does, the folder shows an error, the path
+  stays on both sides, and the journal has a `sync: not deleting a path whose absence is not
+  proven` line for each one; please report it with those lines.
+- **`local dirty`** counts the places on disk the filesystem watcher reported changed since the
+  last pass. **`local dirty untrusted`** is 1 when the watch was not live the whole time since
+  then: after a start, a watch that failed, or an overflowed event queue. **`missed local
+  changes`** counts changes the pass found on disk that a trusted watch did not report. It
+  should stay at zero; the journal then has a `sync: the local dirty set missed changes the walk
+  found` line naming the first one. **`local reused`** counts the paths on disk a pass took from
+  the last pass's walk instead of walking the folder again: it then read only what the watcher
+  reported. A pass with no `local reused` count walked the whole folder. That happens on the
+  first pass, at least once an hour, after the pass before it changed files on disk itself,
+  and after anything that breaks trust in the watch. Only those passes count `missed local
+  changes`.
+  A `sync: root state` line in the journal says when a folder's state changes, for example
+  `from=following to=auditing (local: Overflow)`: the side named is walked in full by the next
+  pass, which takes the folder back to `following`.
+  **`unsure resent`** counts effects sent again that a daemon stopped before it heard back
+  from; the apply step checks whether each already landed before it sends it. **`retried`**
+  counts effects sent again after a failure, and **`superseded`** counts unsettled effects of
+  earlier passes that were no longer needed. A `sync: an effect keeps failing` line names an
+  upload, download, folder or deletion that failed five times in a row.
+  The `sync effects not settled` lines in `pdfs diagnostics` list the oldest of these effects
+  now, one per line, for example
+  `folder 2 trash Old/report.pdf: retry, sent 3 times, 12m4s ago (timed out)`. `issued` means
+  sent and waiting for an answer, `unsure` means a stopped daemon sent it and the next pass has
+  not looked yet, and `retry` or `blocked` means it failed.
+
+Please include these lines when you report a slow folder.
 
 ### Files named `(sync-conflict …)` appeared
 
