@@ -93,6 +93,7 @@ fix it.
 | `proton_theme` | bool | follow system | General → Appearance | Proton's colours instead of the system theme |
 | `online_map` | bool | `false` | General → Appearance | Street map for Places from OpenFreeMap |
 | `tray_hidden` | bool | `false` | General → Appearance | Hide the tray icon |
+| `tray_icon_style` | `automatic` / `light` / `dark` | `automatic` | General → Appearance → Tray icon color | `automatic` uses icons that take the panel's text colour. `light` and `dark` keep a fixed colour, for panels that do not recolour icons |
 | `update_check` | bool | `false` | General → Updates | Ask GitHub once a day for a newer release and show it over the sidebar. Not offered where a package manager installs updates |
 | `update_last_checked` | Unix seconds | none | — | Written by the update check, so a restart does not ask again within a day |
 | `update_latest` | version | none | — | The latest release the update check found |
@@ -100,6 +101,7 @@ fix it.
 | `window` | object | 980 × 680 | Resizing the app window | `width`, `height` (the unmaximized size), `maximized` |
 | `open_with` | object | `xdg-open` | Apps → Open Files With | See [`open_with`](#open_with) |
 | `prompt` | object | built-in window | Apps → Search Launcher | See [`prompt`](#prompt) |
+| `server_url` | URL | none (Proton) | Login page → Advanced | See [`server_url`](#server_url) |
 
 `app_version` and `user_agent` identify the client to Proton. When the keys are absent, the
 client sends its own release (`external-drive-linux@<version>-stable`, `proton-drive-linux/<version>`).
@@ -155,6 +157,25 @@ are small, so this is what decides how fast a folder of many small files syncs.
 Set it to `false` to upload every file in blocks again. The setting is read when the service
 starts. The journal says `small files are uploaded in blocks` while it is off. Please report it if
 you need to turn it off.
+
+### `server_url`
+
+The server the next sign-in goes to, when it is not Proton's: a self-hosted server that speaks the
+Proton Drive API, such as proton-drive-selfhosted, named by its API base URL (`https://drive.example.org/`). Absent means Proton.
+
+The login page sets it under **Advanced → Server address**, and `pdfs login --server <url>` does
+the same from a terminal; `pdfs login --server proton` goes back to Proton. Both remember the
+choice for the next sign-in.
+
+Only a new sign-in reads it. The stored session keeps the server it was made on, and the service
+always resumes there, so changing this never sends one server's session to another. `pdfs status`
+shows the server of a session that is not Proton's.
+
+Use `https://`. Plain `http://` works, which is handy on the same machine, but anywhere else the
+session tokens cross the network unencrypted: files stay end-to-end encrypted, yet anyone on the way
+can act as you. `pdfs login` warns about it. The client trusts public certificate authorities only,
+so a self-signed certificate does not work; put the server behind a reverse proxy with a public
+certificate. Parts of Drive the server does not offer yet (photos, sharing) show as unavailable.
 
 ### `open_with`
 
