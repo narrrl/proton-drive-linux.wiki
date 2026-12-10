@@ -51,6 +51,7 @@ These pages are also published as the
 | [Testing](Testing) | Unit tests, simulation runs and the FUSE acceptance suite |
 | [Translating](Translating) | Adding and updating translations |
 | [Roadmap](Roadmap) | Planned work and verification still owed |
+| [Windows](Windows) | The plan for a Windows client on the Cloud Files API, and what is done so far |
 | [Bug ledger](https://github.com/narrrl/proton-drive-linux/blob/main/docs/BUGS.md) | Every tracked defect with its analysis and status |
 
 Also see [CONTRIBUTING.md](https://github.com/narrrl/proton-drive-linux/blob/main/CONTRIBUTING.md), and [SECURITY.md](https://github.com/narrrl/proton-drive-linux/blob/main/SECURITY.md) to report a

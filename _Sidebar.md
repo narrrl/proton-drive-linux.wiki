@@ -34,6 +34,7 @@
 - [Development guide](Development)
 - [Architecture](Architecture)
 - [Sync engine redesign (draft)](Sync-Engine)
+- [Windows: a Cloud Files adapter](Windows)
 - [Testing](Testing)
 - [Translating Proton Drive for Linux](Translating)
 - [Roadmap](Roadmap)
