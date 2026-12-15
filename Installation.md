@@ -103,7 +103,7 @@ That URL follows `main`. To stay on releases, pin the input to a release tag ins
 the tag to update:
 
 ```nix
-inputs.proton-drive-linux.url = "github:narrrl/proton-drive-linux/v4.3.1";
+inputs.proton-drive-linux.url = "github:narrrl/proton-drive-linux/v4.4.0";
 ```
 
 Each release tag is built with Nix before the release is published.
@@ -180,6 +180,36 @@ two would run different versions of the service.
 To update, download the new release and run its `install.sh`; a running service restarts on the new
 version. Turn on **Preferences → General → Check for updates** to hear about new releases.
 
+### AppImage
+
+`proton-drive-linux-*-x86_64.AppImage` from the latest release bundles GTK, libadwaita and
+WebKitGTK, so it only needs glibc 2.41 or newer (Debian 13, Ubuntu 25.04, Fedora 42, Arch) and
+FUSE 3 with a setuid `fusermount3`. Open it with [Gear Lever](https://github.com/mijorus/gearlever)
+or [Haul](https://github.com/ilikehamradio/haul) to add it to the applications menu; both update it
+from the release's `.zsync` file, through the update information embedded in the AppImage.
+
+The AppImage leaves out the OpenGL libraries, which have to match the host's graphics driver. A
+desktop install has them; on a minimal one, install `libegl1` (Debian, Ubuntu), `libglvnd`
+(Arch) or `libglvnd-egl` (Fedora) if the app does not start and complains about `libEGL.so.1`.
+
+The AppImage runs the desktop app by default; name a program to run that one instead:
+
+```bash
+./proton-drive-linux-*-x86_64.AppImage pdfs status
+./proton-drive-linux-*-x86_64.AppImage pdfs-tray
+```
+
+The background service runs `pdfs daemon` from the AppImage's current path, and the app and the
+tray point it at the new path when an AppImage manager moves the file. See
+[Service managers](#service-managers). The app also adds
+`~/.config/autostart/io.narl.proton-drive-linux-tray.desktop`, so the tray comes back after a
+reboot as it does with the packages; hide the icon from the app's preferences to keep it away.
+
+WebKitGTK's sandbox is turned off inside the AppImage (`WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1`),
+because its bubblewrap cannot reach WebKit's helper programs inside the AppImage's mount. The only
+page WebKit shows is Proton's human verification (CAPTCHA) during sign-in; the packages keep the
+sandbox on.
+
 ## Optional extras
 
 The packages pull in what the client needs. These add features if you install them:
@@ -193,6 +223,36 @@ The packages pull in what the client needs. These add features if you install th
 | `fzf` and a terminal (foot, kitty, alacritty, …) | `pdfs-prompt --fzf`, the search-as-you-type launcher |
 | [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/) (GNOME only) | The tray icon. KDE Plasma and most other desktops show it without help |
 
+## Service managers
+
+The daemon that keeps `~/ProtonDrive` mounted runs as a background service of your login session.
+The app, the tray and `pdfs service` use whichever manager the session has, in this order:
+
+| Manager | Service | Start on login |
+|---|---|---|
+| systemd | `proton-drive.service` (from the package, else written to `~/.config/systemd/user`) | `systemctl --user enable` |
+| dinit (`dinit --user`, e.g. Artix with turnstile) | `~/.config/dinit.d/proton-drive` | a link in the `boot` service's `waits-for.d` directory; without one, add `waits-for = proton-drive` to `boot` yourself |
+| runit (a `runsvdir` you run, or `$SVDIR`) | `<dir>/proton-drive` | no `down` file in that directory |
+| s6 (an `s6-svscan` you run) | `<scandir>/proton-drive` | no `down` file in that directory |
+| none of these (sysvinit, OpenRC, …) | `pdfs supervise`, which restarts the daemon when it exits | `~/.config/autostart/io.narl.proton-drive-linux-daemon.desktop` |
+
+Set `PDFS_SERVICE_MANAGER` to `systemd`, `dinit`, `runit`, `s6` or `builtin` to choose one, and
+`PDFS_SERVICE_DIR` to name the runit or s6 directory. Under every manager but systemd, the
+daemon's output goes to `~/.local/state/proton-drive-linux/daemon.log`.
+
+```bash
+pdfs service status     # the manager in use, and whether the daemon runs
+pdfs service enable     # start it on login
+pdfs service start      # start it now; a running daemon is left alone
+pdfs service restart    # restart it, or start it
+pdfs service stop
+```
+
+A named instance (`PDFS_INSTANCE`) has no background service; run `pdfs daemon` for it by hand.
+
+The autostart entry `pdfs supervise` uses only runs in a desktop session. On a machine without one,
+start `pdfs supervise &` from your shell profile instead.
+
 ## First run
 
 ### With the desktop app
@@ -201,7 +261,7 @@ The packages pull in what the client needs. These add features if you install th
 2. Sign in with your Proton email and password, and your two-factor code if the account has one.
    If Proton asks for a CAPTCHA (common on a VPN or a new network), the app shows the challenge in
    a window and continues after you solve it.
-3. The app enables and starts `proton-drive.service`. Your Drive appears at `~/ProtonDrive`.
+3. The app enables and starts the background service ([Service managers](#service-managers)). Your Drive appears at `~/ProtonDrive`.
 
 The service belongs to your desktop session. It starts after you log in and stops when you log
 out. To put the folder somewhere else, change **Preferences → General → Location**.
@@ -215,7 +275,7 @@ another way stays untouched. Enable it yourself:
 
 ```bash
 pdfs login                                        # email, password, 2FA code
-systemctl --user enable --now proton-drive.service
+pdfs service enable && pdfs service start          # or: systemctl --user enable --now proton-drive.service
 pdfs status                                       # account, mount and queue state
 ```
 

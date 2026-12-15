@@ -294,8 +294,9 @@ have a deadline (`INTERACTIVE_CALL_TIMEOUT`, 20 s); uploads get one that grows w
 
 ## 6. Remote changes
 
-`run_event_sync` follows Proton's event stream for the Drive volume. Each event updates the
-database and the tree, and the kernel is told about entries that changed. The cursor is stored as
+`run_event_sync` follows Proton's event stream for the Drive volume through
+`pdfs_vfs::changes::Changes`. Each event updates the database and the tree, and the kernel is told
+about entries that changed. The cursor is stored as
 events are applied, so changes made while the daemon was stopped arrive at the next start. An
 event for a revision in `own_sealed_rev` is our own echo, not a change from elsewhere.
 
@@ -487,7 +488,7 @@ both with `pdfs_core::search::relevance_score`, so the prompt can merge them int
 | `pdfs-events` | Publishes status, transfer and topic changes to subscribers |
 | `pdfs-sync`, `pdfs-sync-poll` | Mirror passes and the remote poll (§7) |
 | `pdfs-event-sync`, `pdfs-photo-events` | Async tasks on the Tokio runtime that follow the Drive and photos event streams (§6) |
-| `pdfs-gallery` | Async task. Refreshes the gallery's visibility every minute and on request |
+| `pdfs-gallery` | Async task. Refreshes the gallery's visibility when the photo event feed reports a change, at most once a minute, and otherwise every 10 minutes; listings check it themselves once it is a minute old |
 | Tokio runtime | Remote calls |
 | `pdfs-online-probe` | Probes Drive while offline |
 | `pdfs-pin-keeper` | Checks pins once a second for work: every pin at startup, when the link returns and after the event feed loses continuity, and the pins a batch of remote events changed. Downloads files kept offline that are missing or stale; failures retry with a backoff of 30 s to 30 min (`docs/BUGS.md` B282) |
@@ -865,7 +866,7 @@ node once, then asks the service.
 
 What is left in `Core` is the mounted-files side: the tree and its per-mount state, reads,
 queued writes and the drain, listings and sizes, path requests, and the registry of on-demand
-mounts. Step 5 turns that into the `pdfs-vfs` service. `Core` also implements the services'
+mounts. Step 5 turns that into the `pdfs-vfs` service; reads and the Drive side of listings have moved already. `Core` also implements the services'
 host ports and builds each service on demand, which moves to `pdfs-daemon` once the services no
 longer need the tree.
 
@@ -882,6 +883,34 @@ handle counts its changes in a generation, and an fsync holds the handle's barri
 it to writing its sidecar, so overlapping fsyncs record in order (B301). What the service needs
 from Drive and the upload queue goes through `files::FilesHost`, which `Core` implements; the
 FUSE callbacks keep the inode translation, the choice of thread and the reply.
+
+The read service, `reads::Reads`, serves bytes `[a, b)` of one revision of a file: from a
+queued write, the whole-file blob of a pinned file, the in-memory block ring, the on-disk block
+cache, and Drive last, fetching only the blocks the range overlaps. It keeps open revision
+readers, decrypted blocks, block fetches in flight, whole-file repairs and the read-ahead
+detector in `reads::ReadState`, which every mount of the daemon shares. Whether Drive answers,
+whether the system is going to sleep and where a created file landed go through
+`reads::ReadsHost`, which `Core` implements. Reads through an open write handle, and filling a
+closing file's gaps from its base, stay in `pdfs-fuse` and call the service. A Cloud Files
+adapter needs only the service: it asks for ranges the OS has not hydrated, with no handle.
+
+The listing service, `listings::Listings`, answers what is in a folder: Drive's children from the
+cheap enumeration, with what the queue made, moved in or moved away laid over for a folder of
+the account's own (B132, B166), the optimistic size of a queued write (B11), and without the
+trashed, the hidden and names no local file system can hold. `Listings::sizes` fetches exact
+plaintext sizes for files the cheap enumeration left provisional, and `Listings::fetch_exact`
+does both, which is what a Cloud Files placeholder needs. The link state, the daemon's admission
+of cold listings and the bound on a remote call go through `listings::ListingsHost`. The FUSE
+adapter keeps what is about inodes and the kernel: interning a listing into the tree, the single
+flight per folder, the publication of a shared folder's listing, and the `stat`s parked on a
+size upgrade.
+
+The change feed, `changes::Changes`, follows Drive's event stream from the cursor in the DB. Each
+event reports one `changes::Fact`: a node bound under a folder (created, edited, renamed or moved
+in), a node unbound from its folder (trashed or deleted), or a rebuild, when changes went by
+unseen. The adapter applies an event and then acknowledges it, which stores the cursor, and
+`Changes::is_repeat` skips a node update applied lately (B123). The FUSE adapter turns facts into
+kernel invalidations in `apply_event`; Cloud Files will turn them into placeholder updates.
 
 The namespace service, `namespace::Namespace`, serves create, mkdir, unlink, rmdir and rename: whether a
 new node is made on Drive at once or queued, the parked create of a transient name, the POSIX
