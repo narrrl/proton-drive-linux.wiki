@@ -103,7 +103,7 @@ That URL follows `main`. To stay on releases, pin the input to a release tag ins
 the tag to update:
 
 ```nix
-inputs.proton-drive-linux.url = "github:narrrl/proton-drive-linux/v4.4.0";
+inputs.proton-drive-linux.url = "github:narrrl/proton-drive-linux/v4.4.1";
 ```
 
 Each release tag is built with Nix before the release is published.
@@ -486,6 +486,7 @@ Every package installs the same files:
 | `/usr/bin/pdfs-prompt` | Search launcher |
 | `/usr/lib/systemd/user/proton-drive.service` | User service that keeps the drive mounted |
 | `/etc/xdg/autostart/io.narl.proton-drive-linux-tray.desktop` | Starts the tray at login |
+| `/usr/share/applications/io.narl.proton-drive-linux-docs.desktop`, `/usr/share/mime/packages/io.narl.proton-drive-linux.xml` | Opens Proton Docs documents from the file manager |
 | `/usr/share/locale/*/LC_MESSAGES/pdfs.mo` | Translations |
 
 The release tarball's `install.sh` puts the same files under `~/.local` instead of `/usr`, the
